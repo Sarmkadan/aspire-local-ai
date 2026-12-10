@@ -106,6 +106,75 @@ public class LocalModelHealthCheckTests
         Assert.Equal(HealthStatus.Healthy, result.Status);
     }
 
+    [Fact]
+    public async Task CheckHealthAsync_ServerReturnsHttp500_ReturnsUnhealthy()
+    {
+        using var client = new HttpClient(new StubHttpMessageHandler()
+            .Respond(OllamaTags, HttpStatusCode.InternalServerError, "{}"));
+        var check = CreateCheck(["llama3.2"], client, isOllama: true);
+
+        var result = await check.CheckHealthAsync(new HealthCheckContext());
+
+        Assert.Equal(HealthStatus.Unhealthy, result.Status);
+        Assert.IsType<HttpRequestException>(result.Exception);
+    }
+
+    [Fact]
+    public async Task CheckHealthAsync_BodyIsJsonArray_ReturnsUnhealthyWithUnexpectedShape()
+    {
+        using var client = new HttpClient(new StubHttpMessageHandler()
+            .Respond(OllamaTags, HttpStatusCode.OK, "[]"));
+        var check = CreateCheck(["llama3.2"], client, isOllama: true);
+
+        var result = await check.CheckHealthAsync(new HealthCheckContext());
+
+        Assert.Equal(HealthStatus.Unhealthy, result.Status);
+        Assert.Contains("unexpected response shape", result.Description);
+    }
+
+    [Fact]
+    public async Task CheckHealthAsync_ModelEntriesWithNonObjectOrNoName_SkipsThemAndKeepsValidNames()
+    {
+        using var client = new HttpClient(new StubHttpMessageHandler()
+            .Respond(OllamaTags, HttpStatusCode.OK, """{"models":[42,{"size":1},{"name":"llama3.2:latest"}]}"""));
+        var check = CreateCheck(["llama3.2"], client, isOllama: true);
+
+        var result = await check.CheckHealthAsync(new HealthCheckContext());
+
+        Assert.Equal(HealthStatus.Healthy, result.Status);
+        Assert.Equal(new[] { "llama3.2:latest" }, Assert.IsType<List<string>>(result.Data["models"]));
+    }
+
+    [Fact]
+    public async Task CheckHealthAsync_ProbeExceedsTimeout_ReturnsUnhealthy()
+    {
+        using var client = new HttpClient(new StubHttpMessageHandler()
+            .Stall(OllamaTags, TimeSpan.FromSeconds(10)));
+        var check = new LocalModelHealthCheck(
+            _ => Task.FromResult<Uri?>(Endpoint),
+            ["llama3.2"],
+            new LocalAIHealthCheckOptions { Timeout = TimeSpan.FromMilliseconds(50) },
+            client,
+            isOllama: true);
+
+        var result = await check.CheckHealthAsync(new HealthCheckContext());
+
+        Assert.Equal(HealthStatus.Unhealthy, result.Status);
+        Assert.NotNull(result.Exception);
+    }
+
+    [Fact]
+    public async Task CheckHealthAsync_CallerTokenCancelled_ThrowsOperationCanceledException()
+    {
+        using var client = new HttpClient(new StubHttpMessageHandler()
+            .Stall(OllamaTags, TimeSpan.FromSeconds(10)));
+        var check = CreateCheck(["llama3.2"], client, isOllama: true);
+        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(50));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => check.CheckHealthAsync(new HealthCheckContext(), cts.Token));
+    }
+
     private static LocalModelHealthCheck CreateCheck(
         IReadOnlyList<string> requiredModels,
         HttpClient client,

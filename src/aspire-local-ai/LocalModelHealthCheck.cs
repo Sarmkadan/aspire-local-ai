@@ -77,6 +77,11 @@ internal sealed class LocalModelHealthCheck : IHealthCheck
             using var document = await JsonDocument.ParseAsync(body, cancellationToken: probeCts.Token).ConfigureAwait(false);
 
             var loaded = ParseModelNames(document.RootElement);
+            if (loaded is null)
+            {
+                return HealthCheckResult.Unhealthy("unexpected response shape: expected a JSON object");
+            }
+
             var data = new Dictionary<string, object> { ["models"] = loaded };
 
             var missing = _requiredModels.Where(required => !loaded.Any(name => SameModel(name, required))).ToList();
@@ -137,15 +142,24 @@ internal sealed class LocalModelHealthCheck : IHealthCheck
     }
 
     /// <summary>
-    /// Treats network failures, probe timeouts and malformed responses as unhealthy, but lets
+    /// Treats network failures, I/O failures, probe timeouts and malformed responses as unhealthy, but lets
     /// cancellation requested by the caller propagate.
     /// </summary>
     private static bool IsProbeFailure(Exception ex, CancellationToken callerToken) =>
-        ex is HttpRequestException or JsonException
-        || (ex is TaskCanceledException && !callerToken.IsCancellationRequested);
+        ex is HttpRequestException or JsonException or IOException
+        || (ex is OperationCanceledException && !callerToken.IsCancellationRequested);
 
-    private List<string> ParseModelNames(JsonElement root)
+    /// <summary>
+    /// Returns the served model names, skipping entries without a string name, or <see langword="null"/>
+    /// when the root is not a JSON object.
+    /// </summary>
+    private List<string>? ParseModelNames(JsonElement root)
     {
+        if (root.ValueKind != JsonValueKind.Object)
+        {
+            return null;
+        }
+
         var (arrayProperty, nameProperty) = _isOllama ? ("models", "name") : ("data", "id");
         var names = new List<string>();
 
@@ -153,7 +167,8 @@ internal sealed class LocalModelHealthCheck : IHealthCheck
         {
             foreach (var item in items.EnumerateArray())
             {
-                if (item.TryGetProperty(nameProperty, out var value)
+                if (item.ValueKind == JsonValueKind.Object
+                    && item.TryGetProperty(nameProperty, out var value)
                     && value.ValueKind == JsonValueKind.String
                     && value.GetString() is { } name)
                 {

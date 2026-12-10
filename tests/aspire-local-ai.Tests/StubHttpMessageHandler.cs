@@ -11,6 +11,7 @@ internal sealed class StubHttpMessageHandler : HttpMessageHandler
 {
     private readonly Dictionary<string, (HttpStatusCode Status, string Json)> _responses = new(StringComparer.Ordinal);
     private readonly Dictionary<string, Exception> _failures = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, TimeSpan> _stalls = new(StringComparer.Ordinal);
 
     /// <summary>Requests received so far, in arrival order. Requests rejected by cancellation are not recorded.</summary>
     public List<RecordedRequest> Requests { get; } = [];
@@ -29,6 +30,16 @@ internal sealed class StubHttpMessageHandler : HttpMessageHandler
         return this;
     }
 
+    /// <summary>
+    /// Makes requests to the given path wait for <paramref name="delay"/> before answering. The wait honours the
+    /// request's cancellation token, so a probe timeout or caller cancellation ends it early.
+    /// </summary>
+    public StubHttpMessageHandler Stall(string path, TimeSpan delay)
+    {
+        _stalls[path] = delay;
+        return this;
+    }
+
     /// <inheritdoc />
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
     {
@@ -40,6 +51,11 @@ internal sealed class StubHttpMessageHandler : HttpMessageHandler
             ? null
             : await request.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
         Requests.Add(new RecordedRequest(request.Method, path, body));
+
+        if (_stalls.TryGetValue(path, out var stall))
+        {
+            await Task.Delay(stall, cancellationToken).ConfigureAwait(false);
+        }
 
         if (_failures.TryGetValue(path, out var failure))
         {
