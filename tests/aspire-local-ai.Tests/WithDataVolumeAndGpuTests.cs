@@ -136,6 +136,102 @@ public class WithDataVolumeAndGpuTests
         Assert.Null(annotation.Count);
     }
 
+    [Fact]
+    public async Task WithGpu_CalledTwice_LastCallWinsAndRegistersOneCallback()
+    {
+        var appBuilder = DistributedApplication.CreateBuilder();
+        var ollama = appBuilder.AddOllama("ollama").WithGpu().WithGpu(GpuVendor.Nvidia, count: 2);
+
+        var args = await GetRuntimeArgsAsync(ollama);
+
+        Assert.Equal(["--gpus", "2"], args);
+        Assert.Single(ollama.Resource.Annotations.OfType<ContainerRuntimeArgsCallbackAnnotation>());
+        Assert.Single(ollama.Resource.Annotations.OfType<GpuAnnotation>());
+    }
+
+    [Fact]
+    public async Task WithGpu_AmdThenNvidia_PassesOnlyGpusAndRestoresDefaultTag()
+    {
+        var appBuilder = DistributedApplication.CreateBuilder();
+        var ollama = appBuilder.AddOllama("ollama").WithGpu(GpuVendor.Amd).WithGpu(GpuVendor.Nvidia);
+
+        var args = await GetRuntimeArgsAsync(ollama);
+        var image = Assert.Single(ollama.Resource.Annotations.OfType<ContainerImageAnnotation>());
+
+        Assert.Equal(["--gpus", "all"], args);
+        Assert.Equal("latest", image.Tag);
+    }
+
+    [Fact]
+    public async Task WithGpu_NvidiaThenAmd_PassesOnlyDeviceNodes()
+    {
+        var appBuilder = DistributedApplication.CreateBuilder();
+        var ollama = appBuilder.AddOllama("ollama").WithGpu().WithGpu(GpuVendor.Amd);
+
+        var args = await GetRuntimeArgsAsync(ollama);
+
+        Assert.Equal(["--device", "/dev/kfd", "--device", "/dev/dri"], args);
+    }
+
+    [Fact]
+    public void WithGpu_AmdOnPinnedVersion_AppendsRocmSuffix()
+    {
+        var appBuilder = DistributedApplication.CreateBuilder();
+        var ollama = appBuilder.AddOllama("ollama").WithImageTag("0.5.7").WithGpu(GpuVendor.Amd);
+
+        var image = Assert.Single(ollama.Resource.Annotations.OfType<ContainerImageAnnotation>());
+
+        Assert.Equal("0.5.7-rocm", image.Tag);
+    }
+
+    [Fact]
+    public void WithGpu_AmdOnPinnedRocmTag_LeavesTagUnchanged()
+    {
+        var appBuilder = DistributedApplication.CreateBuilder();
+        var ollama = appBuilder.AddOllama("ollama").WithImageTag("0.5.7-rocm").WithGpu(GpuVendor.Amd);
+
+        var image = Assert.Single(ollama.Resource.Annotations.OfType<ContainerImageAnnotation>());
+
+        Assert.Equal("0.5.7-rocm", image.Tag);
+    }
+
+    [Fact]
+    public void WithGpu_AmdThenNvidiaOnPinnedVersion_RestoresPinnedTag()
+    {
+        var appBuilder = DistributedApplication.CreateBuilder();
+        var ollama = appBuilder.AddOllama("ollama").WithImageTag("0.5.7").WithGpu(GpuVendor.Amd).WithGpu(GpuVendor.Nvidia);
+
+        var image = Assert.Single(ollama.Resource.Annotations.OfType<ContainerImageAnnotation>());
+
+        Assert.Equal("0.5.7", image.Tag);
+    }
+
+    [Fact]
+    public void WithGpu_AmdThenNvidiaAfterUserRepinned_KeepsUserTag()
+    {
+        var appBuilder = DistributedApplication.CreateBuilder();
+        var ollama = appBuilder.AddOllama("ollama")
+            .WithGpu(GpuVendor.Amd)
+            .WithImageTag("0.6.0")
+            .WithGpu(GpuVendor.Nvidia);
+
+        var image = Assert.Single(ollama.Resource.Annotations.OfType<ContainerImageAnnotation>());
+
+        Assert.Equal("0.6.0", image.Tag);
+    }
+
+    [Fact]
+    public void WithGpu_AmdWithCount_ThrowsArgumentExceptionForCount()
+    {
+        var appBuilder = DistributedApplication.CreateBuilder();
+        var ollama = appBuilder.AddOllama("ollama");
+
+        var ex = Assert.Throws<ArgumentException>(() => ollama.WithGpu(GpuVendor.Amd, count: 2));
+
+        Assert.Equal("count", ex.ParamName);
+        Assert.Empty(ollama.Resource.Annotations.OfType<GpuAnnotation>());
+    }
+
     private static async Task<List<object>> GetRuntimeArgsAsync<T>(IResourceBuilder<T> builder)
         where T : IResource
     {

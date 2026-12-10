@@ -225,13 +225,17 @@ public static class LocalAIResourceBuilderExtensions
     }
 
     /// <summary>
-    /// Requests GPU passthrough for the container (equivalent to <c>--gpus</c> in Docker).
+    /// Requests GPU passthrough for the container (equivalent to <c>--gpus</c> in Docker). A later call replaces the
+    /// earlier request. For Ollama with <see cref="GpuVendor.Amd"/>, an image tag is switched to its ROCm variant
+    /// (<c>latest</c> becomes <c>rocm</c>, <c>X</c> becomes <c>X-rocm</c>); switching back to NVIDIA reverts that change.
     /// </summary>
     /// <typeparam name="T">Resource type.</typeparam>
     /// <param name="builder">The resource builder.</param>
     /// <param name="vendor">GPU vendor to target.</param>
-    /// <param name="count">Number of devices, or <see langword="null"/> for all.</param>
+    /// <param name="count">Number of devices, or <see langword="null"/> for all. Must be <see langword="null"/> for AMD.</param>
     /// <returns>The same builder for chaining.</returns>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="vendor"/> is unknown, or <paramref name="count"/> is less than 1.</exception>
+    /// <exception cref="ArgumentException"><paramref name="count"/> is non-null for <see cref="GpuVendor.Amd"/>, because device nodes cannot be counted.</exception>
     public static IResourceBuilder<T> WithGpu<T>(
         this IResourceBuilder<T> builder,
         GpuVendor vendor = GpuVendor.Nvidia,
@@ -250,21 +254,80 @@ public static class LocalAIResourceBuilderExtensions
             ArgumentOutOfRangeException.ThrowIfLessThan(c, 1, nameof(count));
         }
 
-        string[] runtimeArgs = vendor switch
+        if (vendor == GpuVendor.Amd && count is not null)
         {
-            GpuVendor.Nvidia => ["--gpus", count is null ? "all" : count.Value.ToString(CultureInfo.InvariantCulture)],
-            GpuVendor.Amd => ["--device", "/dev/kfd", "--device", "/dev/dri"],
-            _ => throw new ArgumentOutOfRangeException(nameof(vendor), vendor, "Unknown GPU vendor."),
-        };
-
-        builder.WithAnnotation(new GpuAnnotation(vendor, count));
-
-        if (vendor == GpuVendor.Amd && builder.Resource is OllamaResource)
-        {
-            builder.WithImageTag(LocalAIContainerImageTags.OllamaRocmTag);
+            throw new ArgumentException("AMD device nodes cannot be counted; pass null to expose all of them.", nameof(count));
         }
 
-        return builder.WithContainerRuntimeArgs(runtimeArgs);
+        // The runtime-args callback is registered once and reads the current GpuAnnotation when the container is started.
+        var isFirstRequest = !builder.Resource.Annotations.OfType<GpuAnnotation>().Any();
+        builder.WithAnnotation(new GpuAnnotation(vendor, count), ResourceAnnotationMutationBehavior.Replace);
+
+        if (isFirstRequest)
+        {
+            var resource = builder.Resource;
+            builder.WithContainerRuntimeArgs(context => AddGpuRuntimeArgs(resource, context.Args));
+        }
+
+        if (builder.Resource is OllamaResource)
+        {
+            ApplyOllamaRocmTag(builder, vendor);
+        }
+
+        return builder;
+    }
+
+    private static void AddGpuRuntimeArgs(IResource resource, IList<object> args)
+    {
+        var gpu = resource.Annotations.OfType<GpuAnnotation>().LastOrDefault();
+        if (gpu is null)
+        {
+            return;
+        }
+
+        string[] runtimeArgs = gpu.Vendor switch
+        {
+            GpuVendor.Nvidia => ["--gpus", gpu.Count is null ? "all" : gpu.Count.Value.ToString(CultureInfo.InvariantCulture)],
+            GpuVendor.Amd => ["--device", "/dev/kfd", "--device", "/dev/dri"],
+            _ => throw new ArgumentOutOfRangeException(nameof(gpu), gpu.Vendor, "Unknown GPU vendor."),
+        };
+
+        foreach (var arg in runtimeArgs)
+        {
+            args.Add(arg);
+        }
+    }
+
+    /// <summary>
+    /// Switches the Ollama image tag to its ROCm variant for AMD, and reverts a switch made here when the vendor is NVIDIA.
+    /// A tag that the user pinned to a ROCm variant, or that was changed after the switch, is left alone.
+    /// </summary>
+    private static void ApplyOllamaRocmTag<T>(IResourceBuilder<T> builder, GpuVendor vendor)
+        where T : ContainerResource
+    {
+        var resource = builder.Resource;
+        var currentTag = resource.Annotations.OfType<ContainerImageAnnotation>().LastOrDefault()?.Tag;
+        var applied = resource.Annotations.OfType<OllamaRocmTagAnnotation>().LastOrDefault();
+
+        if (vendor == GpuVendor.Amd)
+        {
+            if (currentTag is null || currentTag.EndsWith(LocalAIContainerImageTags.OllamaRocmTag, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            var rocmTag = currentTag == LocalAIContainerImageTags.OllamaTag
+                ? LocalAIContainerImageTags.OllamaRocmTag
+                : $"{currentTag}-rocm";
+
+            builder.WithImageTag(rocmTag);
+            builder.WithAnnotation(new OllamaRocmTagAnnotation(currentTag, rocmTag), ResourceAnnotationMutationBehavior.Replace);
+        }
+        else if (applied is not null && currentTag == applied.AppliedTag)
+        {
+            builder.WithImageTag(applied.OriginalTag);
+            resource.Annotations.Remove(applied);
+        }
     }
 
     /// <summary>
