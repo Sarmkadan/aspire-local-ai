@@ -269,6 +269,7 @@ public static class LocalAIResourceBuilderExtensions
 
     /// <summary>
     /// Registers a health check that verifies the server responds and all declared models are loaded.
+    /// Calling this again on the same resource is a no-op; options passed to later calls are ignored.
     /// </summary>
     /// <typeparam name="T">Resource type.</typeparam>
     /// <param name="builder">The resource builder.</param>
@@ -283,6 +284,14 @@ public static class LocalAIResourceBuilderExtensions
 
         options ??= new();
         options.Validate();
+
+        // Idempotent: a second registration would reuse the same key and fail when the HealthCheckService is built.
+        if (builder.Resource.Annotations.OfType<ModelHealthCheckAnnotation>().Any())
+        {
+            return builder;
+        }
+
+        builder.WithAnnotation(new ModelHealthCheckAnnotation());
 
         var key = $"{builder.Resource.Name}_model_check";
         var isOllama = builder.Resource is OllamaResource;
