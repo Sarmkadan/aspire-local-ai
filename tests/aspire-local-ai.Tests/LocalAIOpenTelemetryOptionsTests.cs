@@ -48,6 +48,72 @@ public class LocalAIOpenTelemetryOptionsTests
         Assert.Equal(nameof(LocalAIOpenTelemetryOptions.ResourceAttributes), ex.ParamName);
     }
 
+    [Theory]
+    [InlineData("a=b")]
+    [InlineData("a,b")]
+    [InlineData("a b")]
+    [InlineData("a\tb")]
+    public void Validate_ResourceAttributeKeyWithSeparatorOrWhitespace_ThrowsWithParamName(string key)
+    {
+        var options = new LocalAIOpenTelemetryOptions();
+        options.ResourceAttributes[key] = "value";
+
+        var ex = Assert.Throws<ArgumentException>(options.Validate);
+
+        Assert.Equal(nameof(LocalAIOpenTelemetryOptions.ResourceAttributes), ex.ParamName);
+    }
+
+    [Fact]
+    public void Validate_NullResourceAttributeValue_ThrowsWithParamName()
+    {
+        var options = new LocalAIOpenTelemetryOptions();
+        options.ResourceAttributes["team"] = null!;
+
+        var ex = Assert.Throws<ArgumentException>(options.Validate);
+
+        Assert.Equal(nameof(LocalAIOpenTelemetryOptions.ResourceAttributes), ex.ParamName);
+    }
+
+    [Fact]
+    public async Task WithOpenTelemetry_ResourceAttributeValueWithSeparatorsAndSpace_IsPercentEncoded()
+    {
+        var options = new LocalAIOpenTelemetryOptions();
+        options.ResourceAttributes["deployment.environment"] = "eu,staging=a b";
+        options.ResourceAttributes["note"] = "free text, with spaces";
+        var ollama = SharedAppBuilder.AddOllama(UniqueName("ollama")).WithOpenTelemetry(options);
+        var baseline = SharedAppBuilder.AddOllama(UniqueName("baseline")).WithOtlpExporter();
+
+        var env = await GetEnvironmentAsync(ollama);
+        var baselineEnv = await GetEnvironmentAsync(baseline);
+
+        Assert.Equal(
+            $"{baselineEnv["OTEL_RESOURCE_ATTRIBUTES"]},deployment.environment=eu%2Cstaging%3Da%20b,note=free%20text%2C%20with%20spaces",
+            env["OTEL_RESOURCE_ATTRIBUTES"]);
+    }
+
+    [Fact]
+    public async Task WithOpenTelemetry_NonStringExistingResourceAttributes_IsComposedNotReplaced()
+    {
+        var options = new LocalAIOpenTelemetryOptions();
+        options.ResourceAttributes["team"] = "ml";
+        var ollama = SharedAppBuilder.AddOllama(UniqueName("ollama")).WithOpenTelemetry(options);
+        var env = new Dictionary<string, object>
+        {
+            // Stands in for the non-string value WithOtlpExporter can leave behind.
+            ["OTEL_RESOURCE_ATTRIBUTES"] = ReferenceExpression.Create($"service.instance.id=abc"),
+        };
+        var context = new EnvironmentCallbackContext(
+            new DistributedApplicationExecutionContext(
+                new DistributedApplicationExecutionContextOptions(DistributedApplicationOperation.Run)),
+            env);
+
+        // WithOpenTelemetry registers the attribute callback last; run it alone against the pre-set value.
+        await ollama.Resource.Annotations.OfType<EnvironmentCallbackAnnotation>().Last().Callback(context);
+
+        var composed = Assert.IsType<ReferenceExpression>(env["OTEL_RESOURCE_ATTRIBUTES"]);
+        Assert.Equal("service.instance.id=abc,team=ml", await composed.GetValueAsync(CancellationToken.None));
+    }
+
     [Fact]
     public void WithOpenTelemetry_NullOptions_ThrowsWithParamName()
     {

@@ -366,15 +366,20 @@ public static class LocalAIResourceBuilderExtensions
 
         if (options.ResourceAttributes.Count > 0)
         {
-            var attributes = string.Join(',', options.ResourceAttributes.Select(kv => $"{kv.Key}={kv.Value}"));
+            var attributes = string.Join(',', options.ResourceAttributes.Select(kv => $"{kv.Key}={Uri.EscapeDataString(kv.Value)}"));
 
             // WithOtlpExporter already sets OTEL_RESOURCE_ATTRIBUTES (service.instance.id), so append rather than replace.
+            // The existing value may be a non-string expression, in which case the result is composed as a ReferenceExpression.
             builder.WithEnvironment(context =>
             {
-                context.EnvironmentVariables["OTEL_RESOURCE_ATTRIBUTES"] =
-                    context.EnvironmentVariables.TryGetValue("OTEL_RESOURCE_ATTRIBUTES", out var existing) && existing is string { Length: > 0 } current
-                        ? $"{current},{attributes}"
-                        : attributes;
+                context.EnvironmentVariables.TryGetValue("OTEL_RESOURCE_ATTRIBUTES", out var existing);
+                context.EnvironmentVariables["OTEL_RESOURCE_ATTRIBUTES"] = existing switch
+                {
+                    null or string { Length: 0 } => attributes,
+                    string current => $"{current},{attributes}",
+                    IValueProvider => ComposeWithValueProvider(existing, attributes),
+                    _ => $"{Convert.ToString(existing, CultureInfo.InvariantCulture)},{attributes}",
+                };
             });
         }
 
@@ -414,6 +419,17 @@ public static class LocalAIResourceBuilderExtensions
         }
 
         return builder;
+    }
+
+    /// <summary>
+    /// Appends a literal comma-separated suffix to a value provider, keeping the provider so it is resolved at run time.
+    /// </summary>
+    private static ReferenceExpression ComposeWithValueProvider(object existing, string suffix)
+    {
+        var expression = new ReferenceExpressionBuilder();
+        expression.AppendValueProvider(existing, null);
+        expression.AppendLiteral($",{suffix}");
+        return expression.Build();
     }
 }
 
