@@ -3,6 +3,7 @@ using Aspire.Hosting;
 using Aspire.Hosting.ApplicationModel;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
+using Microsoft.Extensions.Hosting;
 
 namespace AspireLocalAI;
 
@@ -43,36 +44,85 @@ public static class LocalAIResourceBuilderExtensions
                 targetPort: OllamaResource.DefaultPort,
                 name: OllamaResource.PrimaryEndpointName);
 
-        builder.Eventing.Subscribe<ResourceReadyEvent>(resource, async (evt, ct) =>
+        // Not ResourceReadyEvent: the health check stays Degraded until the pull finishes, so waiting for Ready deadlocks.
+        // The orchestrator awaits subscribers before starting the container, so the pull runs in a background task.
+        builder.Eventing.Subscribe<ResourceEndpointsAllocatedEvent>(resource, (evt, eventToken) =>
         {
-            var notifications = evt.Services.GetRequiredService<ResourceNotificationService>();
-
-            var value = await resource.PrimaryEndpoint.GetValueAsync(ct).ConfigureAwait(false)
-                ?? throw new InvalidOperationException($"Endpoint of Ollama resource '{resource.Name}' is not allocated.");
-
-            // Status updates are fire-and-forget from the puller's sync callback; the last one is awaited below.
-            var lastPublish = Task.CompletedTask;
-            void ReportStatus(string text) =>
-                lastPublish = notifications.PublishUpdateAsync(resource, s => s with
-                {
-                    State = new ResourceStateSnapshot(text, KnownResourceStateStyles.Info),
-                });
-
-            await OllamaModelPuller.PullMissingAsync(
-                new Uri(value),
-                resource.Models,
-                PullClient,
-                ReportStatus,
-                ct).ConfigureAwait(false);
-
-            await lastPublish.ConfigureAwait(false);
+            var services = evt.Services;
+            var stopping = services.GetRequiredService<IHostApplicationLifetime>().ApplicationStopping;
+            // The helper reports its own failures as resource state, so the returned task is intentionally not awaited.
+            _ = PullModelsWhenRunningAsync(resource, services, stopping);
+            return Task.CompletedTask;
         });
 
         return resourceBuilder;
     }
 
-    // Pulls can run for many minutes on large models, so no request timeout; cancellation comes from the event token.
+    // Pulls can run for many minutes on large models, so no request timeout; cancellation comes from the app lifetime.
     private static readonly HttpClient PullClient = new() { Timeout = Timeout.InfiniteTimeSpan };
+
+    private static readonly TimeSpan PullReadyTimeout = TimeSpan.FromMinutes(2);
+    private static readonly TimeSpan PullRetryInterval = TimeSpan.FromSeconds(2);
+
+    /// <summary>
+    /// Waits for the Ollama container to be running, pulls the declared models that are missing, and then restores the
+    /// resource state that was shown before the pull. A failed pull is published as an error state instead of being
+    /// thrown, because nothing awaits this task.
+    /// </summary>
+    private static async Task PullModelsWhenRunningAsync(OllamaResource resource, IServiceProvider services, CancellationToken ct)
+    {
+        if (resource.Models.Count == 0)
+        {
+            return;
+        }
+
+        var notifications = services.GetRequiredService<ResourceNotificationService>();
+
+        try
+        {
+            await notifications.WaitForResourceAsync(resource.Name, KnownResourceStates.Running, ct).ConfigureAwait(false);
+
+            var value = await resource.PrimaryEndpoint.GetValueAsync(ct).ConfigureAwait(false)
+                ?? throw new InvalidOperationException($"Endpoint of Ollama resource '{resource.Name}' is not allocated.");
+            var endpoint = new Uri(value);
+
+            var previousState = notifications.TryGetCurrentState(resource.Name, out var current)
+                ? current.Snapshot.State
+                : null;
+
+            // Status callbacks come from the puller's sync Action; every publish is kept and awaited before the restore.
+            var publishes = new List<Task>();
+            void ReportStatus(string text) =>
+                publishes.Add(notifications.PublishUpdateAsync(resource, s => s with
+                {
+                    State = new ResourceStateSnapshot(text, KnownResourceStateStyles.Info),
+                }));
+
+            await OllamaServerProbe.WaitUntilReachableAsync(endpoint, PullClient, PullReadyTimeout, PullRetryInterval, ct)
+                .ConfigureAwait(false);
+
+            await OllamaModelPuller.PullMissingAsync(endpoint, resource.Models, PullClient, ReportStatus, ct)
+                .ConfigureAwait(false);
+
+            await Task.WhenAll(publishes).ConfigureAwait(false);
+
+            if (publishes.Count > 0)
+            {
+                await notifications.PublishUpdateAsync(resource, s => s with { State = previousState }).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // App is shutting down; nothing to report.
+        }
+        catch (Exception ex)
+        {
+            await notifications.PublishUpdateAsync(resource, s => s with
+            {
+                State = new ResourceStateSnapshot($"Model pull failed: {ex.Message}", KnownResourceStateStyles.Error),
+            }).ConfigureAwait(false);
+        }
+    }
 
     /// <summary>
     /// Adds a vLLM container resource serving a single model to the application model.
