@@ -86,6 +86,17 @@ var openAi = new OpenAIClient(
 var chatClient = openAi.GetChatClient(model);
 ```
 
+Gated Hugging Face models (most Llama, Gemma and Mistral checkpoints) need a token to download. Pass it as a secret
+parameter; the value is injected as `HF_TOKEN` and `HUGGING_FACE_HUB_TOKEN` and stays a secret reference in the
+application model and the publish manifest:
+
+```csharp
+var hfToken = builder.AddParameter("hf-token", secret: true);
+
+var vllm = builder.AddVllm("vllm", "meta-llama/Llama-3.1-8B-Instruct")
+    .WithHuggingFaceToken(hfToken);
+```
+
 ## GPU passthrough
 
 `WithGpu()` adds the runtime arguments below to the container. It works the same way for Ollama and vLLM.
@@ -113,7 +124,7 @@ Requires .NET 9 SDK and Docker (or Podman). GPU support needs the NVIDIA Contain
 | `OllamaResource` | Ollama container, multiple models, `Endpoint=...` connection string |
 | `VllmResource` | vLLM container, single model, OpenAI-compatible `/v1` endpoint |
 | `ILocalModelServer` | Common contract used by health checks and telemetry |
-| `LocalAIResourceBuilderExtensions` | `AddOllama`, `AddVllm`, `WithModel`, `WithDataVolume`, `WithGpu`, `WithModelHealthCheck`, `WithOpenTelemetry` |
+| `LocalAIResourceBuilderExtensions` | `AddOllama`, `AddVllm`, `WithModel`, `WithDataVolume`, `WithHuggingFaceToken`, `WithGpu`, `WithModelHealthCheck`, `WithOpenTelemetry` |
 | `LocalAIHealthCheckOptions` | Timeout, `RequireAllModels`, `WarmupPrompt` |
 
 ## Health checks

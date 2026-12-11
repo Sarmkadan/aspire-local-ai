@@ -225,6 +225,48 @@ public static class LocalAIResourceBuilderExtensions
     }
 
     /// <summary>
+    /// Passes a Hugging Face token to the vLLM container as <c>HF_TOKEN</c> and <c>HUGGING_FACE_HUB_TOKEN</c>, which
+    /// gated models (for example Llama, Gemma and Mistral checkpoints) need in order to download. The parameter is
+    /// referenced rather than copied, so its value stays secret in the application model and the publish manifest.
+    /// A later call replaces the earlier token.
+    /// </summary>
+    /// <param name="builder">The vLLM resource builder.</param>
+    /// <param name="token">Parameter holding the token, typically created with <c>AddParameter(name, secret: true)</c>.</param>
+    /// <returns>The same builder for chaining.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="builder"/> or <paramref name="token"/> is null.</exception>
+    public static IResourceBuilder<VllmResource> WithHuggingFaceToken(
+        this IResourceBuilder<VllmResource> builder,
+        IResourceBuilder<ParameterResource> token)
+    {
+        ArgumentNullException.ThrowIfNull(builder);
+        ArgumentNullException.ThrowIfNull(token);
+
+        // The environment callback is registered once and reads the current annotation when the container is started.
+        var isFirstRequest = !builder.Resource.Annotations.OfType<HuggingFaceTokenAnnotation>().Any();
+        builder.WithAnnotation(new HuggingFaceTokenAnnotation(token.Resource), ResourceAnnotationMutationBehavior.Replace);
+
+        if (isFirstRequest)
+        {
+            var resource = builder.Resource;
+            builder.WithEnvironment(context => ApplyHuggingFaceToken(resource, context.EnvironmentVariables));
+        }
+
+        return builder;
+    }
+
+    private static void ApplyHuggingFaceToken(IResource resource, IDictionary<string, object> environment)
+    {
+        var token = resource.Annotations.OfType<HuggingFaceTokenAnnotation>().LastOrDefault();
+        if (token is null)
+        {
+            return;
+        }
+
+        environment["HF_TOKEN"] = token.Token;
+        environment["HUGGING_FACE_HUB_TOKEN"] = token.Token;
+    }
+
+    /// <summary>
     /// Requests GPU passthrough for the container (equivalent to <c>--gpus</c> in Docker). A later call replaces the
     /// earlier request. For Ollama with <see cref="GpuVendor.Amd"/>, an image tag is switched to its ROCm variant
     /// (<c>latest</c> becomes <c>rocm</c>, <c>X</c> becomes <c>X-rocm</c>); switching back to NVIDIA reverts that change.
