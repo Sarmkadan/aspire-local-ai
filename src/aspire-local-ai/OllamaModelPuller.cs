@@ -8,7 +8,7 @@ namespace AspireLocalAI;
 /// Pulls the models declared on an Ollama server that are not yet present in its local store.
 /// </summary>
 /// <remarks>
-/// Uses <c>GET /api/tags</c> to list installed models and <c>POST /api/pull</c> (non-streaming) to fetch missing ones,
+/// Uses <c>GET /api/tags</c> to list installed models and <c>POST /api/pull</c> (streaming NDJSON) to fetch missing ones,
 /// one at a time. Tags are compared with an optional <c>:latest</c> suffix ignored on both sides.
 /// </remarks>
 internal sealed class OllamaModelPuller
@@ -25,7 +25,7 @@ internal sealed class OllamaModelPuller
     /// <param name="http">Client used for the requests.</param>
     /// <param name="reportStatus">Receives a progress message before and after each pull.</param>
     /// <param name="ct">Cancellation token.</param>
-    /// <exception cref="InvalidOperationException">The server returned a non-success status.</exception>
+    /// <exception cref="InvalidOperationException">The server returned a non-success status, an error line in the pull stream, or a stream that ended before success.</exception>
     public static async Task PullMissingAsync(
         Uri endpoint,
         IReadOnlyList<string> models,
@@ -49,7 +49,7 @@ internal sealed class OllamaModelPuller
             }
 
             reportStatus($"Pulling {tag}");
-            await PullAsync(endpoint, tag, http, ct).ConfigureAwait(false);
+            await PullAsync(endpoint, tag, http, reportStatus, ct).ConfigureAwait(false);
             reportStatus($"Pulled {tag}");
         }
     }
@@ -77,13 +77,71 @@ internal sealed class OllamaModelPuller
         return installed;
     }
 
-    private static async Task PullAsync(Uri endpoint, string tag, HttpClient http, CancellationToken ct)
+    private static async Task PullAsync(
+        Uri endpoint,
+        string tag,
+        HttpClient http,
+        Action<string> reportStatus,
+        CancellationToken ct)
     {
-        var payload = JsonSerializer.Serialize(new PullRequest(tag, Stream: false));
+        var payload = JsonSerializer.Serialize(new PullRequest(tag, Stream: true));
         using var content = new StringContent(payload, Encoding.UTF8, "application/json");
+        using var request = new HttpRequestMessage(HttpMethod.Post, new Uri(endpoint, PullPath)) { Content = content };
 
-        using var response = await http.PostAsync(new Uri(endpoint, PullPath), content, ct).ConfigureAwait(false);
+        using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
         await EnsureSuccessAsync(response, $"pull {tag}", ct).ConfigureAwait(false);
+
+        await using var body = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        using var reader = new StreamReader(body, Encoding.UTF8);
+
+        var lastPercent = -1;
+        while (await reader.ReadLineAsync(ct).ConfigureAwait(false) is { } line)
+        {
+            if (string.IsNullOrWhiteSpace(line))
+            {
+                continue;
+            }
+
+            using var document = JsonDocument.Parse(line);
+            var root = document.RootElement;
+
+            // Ollama reports streaming failures as a 200 response carrying an error line.
+            if (root.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.String)
+            {
+                throw new InvalidOperationException(error.GetString() ?? "Ollama reported an unspecified pull error.");
+            }
+
+            if (root.TryGetProperty("status", out var status)
+                && status.ValueKind == JsonValueKind.String
+                && status.GetString() == "success")
+            {
+                return;
+            }
+
+            if (TryGetPercent(root, out var percent) && percent != lastPercent)
+            {
+                lastPercent = percent;
+                reportStatus($"Pulling {tag} {percent}%");
+            }
+        }
+
+        throw new InvalidOperationException($"Ollama pull of {tag} ended before reporting success.");
+    }
+
+    private static bool TryGetPercent(JsonElement line, out int percent)
+    {
+        percent = 0;
+        if (line.TryGetProperty("total", out var total)
+            && line.TryGetProperty("completed", out var completed)
+            && total.TryGetInt64(out var totalBytes)
+            && completed.TryGetInt64(out var completedBytes)
+            && totalBytes > 0)
+        {
+            percent = (int)Math.Clamp(completedBytes * 100 / totalBytes, 0, 100);
+            return true;
+        }
+
+        return false;
     }
 
     private static async Task EnsureSuccessAsync(HttpResponseMessage response, string operation, CancellationToken ct)

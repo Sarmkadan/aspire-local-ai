@@ -24,7 +24,7 @@ public class OllamaModelPullerTests
     }
 
     [Fact]
-    public async Task PullMissingAsync_OneModelMissing_PostsOnePullWithNameAndNoStreaming()
+    public async Task PullMissingAsync_OneModelMissing_PostsOnePullWithNameAndStreamEnabled()
     {
         var handler = new StubHttpMessageHandler()
             .Respond(Tags, HttpStatusCode.OK, """{"models":[{"name":"llama3.2:latest"}]}""")
@@ -39,8 +39,91 @@ public class OllamaModelPullerTests
         Assert.Equal(Pull, pull.Path);
         using var body = JsonDocument.Parse(pull.Body!);
         Assert.Equal("nomic-embed-text", body.RootElement.GetProperty("name").GetString());
-        Assert.False(body.RootElement.GetProperty("stream").GetBoolean());
+        Assert.True(body.RootElement.GetProperty("stream").GetBoolean());
         Assert.Equal(["Pulling nomic-embed-text", "Pulled nomic-embed-text"], statuses);
+    }
+
+    [Fact]
+    public async Task PullMissingAsync_MultiLineNdjson_ReportsEachWholePercentChangeOnly()
+    {
+        var handler = new StubHttpMessageHandler()
+            .Respond(Tags, HttpStatusCode.OK, """{"models":[]}""")
+            .Respond(Pull, HttpStatusCode.OK, Ndjson(
+                """{"status":"pulling manifest"}""",
+                """{"status":"downloading","digest":"sha256:a","total":300,"completed":0}""",
+                """{"status":"downloading","digest":"sha256:a","total":300,"completed":1}""",
+                """{"status":"downloading","digest":"sha256:a","total":300,"completed":2}""",
+                """{"status":"downloading","digest":"sha256:a","total":300,"completed":3}""",
+                """{"status":"downloading","digest":"sha256:a","total":300,"completed":150}""",
+                """{"status":"downloading","digest":"sha256:a","total":300,"completed":300}""",
+                """{"status":"verifying sha256 digest"}""",
+                """{"status":"success"}"""));
+        using var client = new HttpClient(handler);
+        var statuses = new List<string>();
+
+        await OllamaModelPuller.PullMissingAsync(Endpoint, ["llama3.2"], client, statuses.Add, CancellationToken.None);
+
+        Assert.Equal(
+            [
+                "Pulling llama3.2",
+                "Pulling llama3.2 0%",
+                "Pulling llama3.2 1%",
+                "Pulling llama3.2 50%",
+                "Pulling llama3.2 100%",
+                "Pulled llama3.2",
+            ],
+            statuses);
+    }
+
+    [Fact]
+    public async Task PullMissingAsync_StreamContainsErrorLine_ThrowsWithServerMessageAndDoesNotReportPulled()
+    {
+        const string errorMessage = "pull model manifest: file does not exist";
+        var handler = new StubHttpMessageHandler()
+            .Respond(Tags, HttpStatusCode.OK, """{"models":[]}""")
+            .Respond(Pull, HttpStatusCode.OK, Ndjson(
+                """{"status":"pulling manifest"}""",
+                $$"""{"error":"{{errorMessage}}"}"""));
+        using var client = new HttpClient(handler);
+        var statuses = new List<string>();
+
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            OllamaModelPuller.PullMissingAsync(Endpoint, ["missing:1b"], client, statuses.Add, CancellationToken.None));
+
+        Assert.Equal(errorMessage, ex.Message);
+        Assert.Equal(["Pulling missing:1b"], statuses);
+    }
+
+    [Fact]
+    public async Task PullMissingAsync_StreamEndsWithoutSuccess_ThrowsInvalidOperationException()
+    {
+        var handler = new StubHttpMessageHandler()
+            .Respond(Tags, HttpStatusCode.OK, """{"models":[]}""")
+            .Respond(Pull, HttpStatusCode.OK, Ndjson(
+                """{"status":"pulling manifest"}""",
+                """{"status":"downloading","total":100,"completed":50}"""));
+        using var client = new HttpClient(handler);
+        var statuses = new List<string>();
+
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            OllamaModelPuller.PullMissingAsync(Endpoint, ["llama3.2"], client, statuses.Add, CancellationToken.None));
+
+        Assert.Contains("llama3.2", ex.Message);
+        Assert.Equal(["Pulling llama3.2", "Pulling llama3.2 50%"], statuses);
+    }
+
+    [Fact]
+    public async Task PullMissingAsync_BlankLinesInStream_AreIgnored()
+    {
+        var handler = new StubHttpMessageHandler()
+            .Respond(Tags, HttpStatusCode.OK, """{"models":[]}""")
+            .Respond(Pull, HttpStatusCode.OK, "\n{\"status\":\"pulling manifest\"}\n\n   \n{\"status\":\"success\"}\n\n");
+        using var client = new HttpClient(handler);
+        var statuses = new List<string>();
+
+        await OllamaModelPuller.PullMissingAsync(Endpoint, ["llama3.2"], client, statuses.Add, CancellationToken.None);
+
+        Assert.Equal(["Pulling llama3.2", "Pulled llama3.2"], statuses);
     }
 
     [Fact]
@@ -263,6 +346,8 @@ public class OllamaModelPullerTests
 
         Assert.Equal([Tags, Pull], handler.Requests.Select(r => r.Path).ToList());
     }
+
+    private static string Ndjson(params string[] lines) => string.Join('\n', lines);
 
     private static List<string> PostedModelNames(StubHttpMessageHandler handler) =>
         handler.Requests
