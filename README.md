@@ -183,6 +183,11 @@ and it can be overridden with `WithDataVolume("name")`.
 | Ollama | `/root/.ollama` |
 | vLLM | `/root/.cache/huggingface` |
 
+To reuse weights already on the host, call `WithDataBindMount("/path/on/host")` instead, for example
+`WithDataBindMount("/home/you/.ollama")` after a native Ollama install. Use an absolute path, since `~` is not expanded. Pass `isReadOnly: true` to prevent the container
+from writing; for Ollama this also prevents pulling declared models that are not already on the host. Use either
+`WithDataVolume()` or `WithDataBindMount()` per resource, not both, since both mount the same data path.
+
 ## Status
 
 Early scaffold. Public API shape is defined; implementations are in progress. See issues for the roadmap.

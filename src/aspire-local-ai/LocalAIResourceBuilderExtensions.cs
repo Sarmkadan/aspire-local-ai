@@ -213,15 +213,59 @@ public static class LocalAIResourceBuilderExtensions
             ArgumentException.ThrowIfNullOrWhiteSpace(name);
         }
 
-        var targetPath = builder.Resource switch
-        {
-            OllamaResource => OllamaResource.DataMountPath,
-            VllmResource => VllmResource.DataMountPath,
-            _ => throw new InvalidOperationException(
-                $"No data mount path is known for resource type '{builder.Resource.GetType().Name}'."),
-        };
+        var targetPath = GetDataMountPath(builder.Resource);
+        ThrowIfDataPathAlreadyMounted(builder.Resource, targetPath);
 
         return builder.WithVolume(name ?? $"{builder.Resource.Name}-data", targetPath, isReadOnly: false);
+    }
+
+    /// <summary>
+    /// Mounts a host directory over the model data path so weights already on the host (for example
+    /// <c>~/.ollama</c> from a native Ollama install or <c>~/.cache/huggingface</c>) are reused without a re-download.
+    /// </summary>
+    /// <remarks>
+    /// For Ollama, a read-only mount prevents model pulls: the mount is applied as given, and a model declared with
+    /// <see cref="WithModel{T}"/> that is not already present on the host will fail to pull. Read-only is not checked
+    /// against declared models because <see cref="WithModel{T}"/> may be called after this method.
+    /// </remarks>
+    /// <typeparam name="T">Resource type.</typeparam>
+    /// <param name="builder">The resource builder.</param>
+    /// <param name="source">Absolute path of the host directory to mount.</param>
+    /// <param name="isReadOnly">When <see langword="true"/>, the container cannot write to the mounted directory.</param>
+    /// <returns>The same builder for chaining.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="builder"/> is <see langword="null"/>.</exception>
+    /// <exception cref="ArgumentException"><paramref name="source"/> is <see langword="null"/>, empty, or whitespace.</exception>
+    /// <exception cref="InvalidOperationException">
+    /// The resource already mounts something at its data path, for example via <see cref="WithDataVolume{T}"/>.
+    /// </exception>
+    public static IResourceBuilder<T> WithDataBindMount<T>(this IResourceBuilder<T> builder, string source, bool isReadOnly = false)
+        where T : ContainerResource, ILocalModelServer
+    {
+        ArgumentNullException.ThrowIfNull(builder);
+        ArgumentException.ThrowIfNullOrWhiteSpace(source);
+
+        var targetPath = GetDataMountPath(builder.Resource);
+        ThrowIfDataPathAlreadyMounted(builder.Resource, targetPath);
+
+        return builder.WithBindMount(source, targetPath, isReadOnly);
+    }
+
+    private static string GetDataMountPath(IResource resource) => resource switch
+    {
+        OllamaResource => OllamaResource.DataMountPath,
+        VllmResource => VllmResource.DataMountPath,
+        _ => throw new InvalidOperationException(
+            $"No data mount path is known for resource type '{resource.GetType().Name}'."),
+    };
+
+    private static void ThrowIfDataPathAlreadyMounted(IResource resource, string targetPath)
+    {
+        if (resource.Annotations.OfType<ContainerMountAnnotation>().Any(mount => mount.Target == targetPath))
+        {
+            throw new InvalidOperationException(
+                $"Resource '{resource.Name}' already mounts a volume or bind mount at '{targetPath}'. " +
+                "Use either WithDataVolume or WithDataBindMount for the model data path, not both.");
+        }
     }
 
     /// <summary>
